@@ -9,17 +9,124 @@ const charCount = document.getElementById('charCount');
 const confessionsList = document.getElementById('confessionsList');
 const confessionCount = document.getElementById('confessionCount');
 
+// Supabase client
+let supabase;
+let sdk = null; // Farcaster SDK
+let userProfile = null; // Farcaster user profile
+let appLoaded = false;
+
 // Confessions array to store all confessions
 let confessions = [];
+let userLikes = new Set(); // Track user's likes
+let userIdentifier = null; // Anonymous user identifier
 
-// Load confessions from localStorage on page load
-document.addEventListener('DOMContentLoaded', () => {
-    // Clear any existing confessions from localStorage to start fresh
-    localStorage.removeItem('spicyConfessions');
-    confessions = [];
-    renderConfessions();
-    updateConfessionCount();
+// Initialize app
+document.addEventListener('DOMContentLoaded', async () => {
+    await initializeApp();
 });
+
+async function initializeApp() {
+    try {
+        // Initialize Farcaster Mini App SDK
+        await initializeMiniApp();
+        
+        // Initialize Supabase client
+        if (window.SUPABASE_CONFIG) {
+            supabase = window.supabase.createClient(
+                window.SUPABASE_CONFIG.url, 
+                window.SUPABASE_CONFIG.anonKey
+            );
+        } else {
+            console.error('Supabase configuration not found');
+            return;
+        }
+
+        // Generate or retrieve user identifier for anonymous likes
+        userIdentifier = localStorage.getItem('spicy_user_id') || generateUserIdentifier();
+        localStorage.setItem('spicy_user_id', userIdentifier);
+
+        // Load confessions and user likes
+        await loadConfessions();
+        await loadUserLikes();
+        
+        // Mark app as loaded and call ready
+        if (!appLoaded) {
+            appLoaded = true;
+            if (sdk && sdk.actions) {
+                await sdk.actions.ready();
+                console.log('Mini App SDK ready - splash screen hidden');
+            }
+        }
+    } catch (error) {
+        console.error('App initialization failed:', error);
+        // Still call ready even if there's an error to hide splash screen
+        if (sdk && sdk.actions) {
+            await sdk.actions.ready();
+        }
+    }
+}
+
+async function initializeMiniApp() {
+    try {
+        // Wait for SDK to be available from the module script
+        let attempts = 0;
+        while (!window.sdk && attempts < 50) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            attempts++;
+        }
+        
+        if (window.sdk) {
+            sdk = window.sdk;
+            console.log('Farcaster SDK loaded successfully');
+        } else {
+            console.log('Farcaster SDK not available after waiting, creating mock');
+        }
+        
+        if (!sdk) {
+            console.log('Farcaster SDK not available, running in standalone mode');
+            // Create a mock SDK for standalone mode
+            sdk = {
+                actions: {
+                    ready: async () => console.log('Mock SDK ready - no splash screen to hide')
+                },
+                user: null,
+                haptics: {
+                    impact: () => {}
+                },
+                notifications: {
+                    requestPermission: () => Promise.resolve(),
+                    send: () => Promise.resolve()
+                },
+                share: null
+            };
+        }
+        
+        // Get user profile/context if available
+        if (sdk && sdk.context) {
+            try {
+                userProfile = sdk.context.user;
+                console.log('User profile from context:', userProfile);
+                
+                // If we have a Farcaster user, use their FID instead of anonymous identifier
+                if (userProfile && userProfile.fid) {
+                    userIdentifier = `fid_${userProfile.fid}`;
+                    localStorage.setItem('spicy_user_id', userIdentifier);
+                    console.log('Using Farcaster FID as identifier:', userIdentifier);
+                }
+            } catch (error) {
+                console.log('User not authenticated or not in Mini App environment');
+            }
+        }
+    } catch (error) {
+        console.log('Mini App SDK initialization failed:', error);
+        // Create fallback mock SDK
+        sdk = {
+            actions: {
+                ready: async () => console.log('Fallback SDK ready')
+            }
+        };
+    }
+}
 
 // Modal functionality
 postBtn.addEventListener('click', () => {
@@ -60,23 +167,45 @@ confessionText.addEventListener('input', () => {
 });
 
 // Submit confession
-submitBtn.addEventListener('click', () => {
+submitBtn.addEventListener('click', async () => {
     const text = confessionText.value.trim();
     if (text) {
-        addConfession(text);
-        closeModalFunc();
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Posting...';
+        
+        const success = await addConfession(text);
+        if (success) {
+            closeModalFunc();
+            showSuccessAnimation();
+        } else {
+            showErrorAnimation();
+        }
+        
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Post Confession';
     }
 });
 
 // Keyboard shortcuts
-document.addEventListener('keydown', (e) => {
+document.addEventListener('keydown', async (e) => {
     // Ctrl/Cmd + Enter to submit
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         if (confessionModal.style.display === 'block') {
             const text = confessionText.value.trim();
-            if (text) {
-                addConfession(text);
-                closeModalFunc();
+            if (text && !submitBtn.disabled) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Posting...';
+                
+                const success = await addConfession(text);
+                if (success) {
+                    closeModalFunc();
+                    showSuccessAnimation();
+                } else {
+                    showErrorAnimation();
+                }
+                
+                submitBtn.disabled = false;
+                submitBtn.textContent = 'Post Confession';
             }
         }
     }
@@ -108,26 +237,30 @@ function closeModalFunc() {
     document.body.style.overflow = 'auto';
 }
 
-function addConfession(text) {
-    const confession = {
-        id: Date.now(),
-        text: text,
-        timestamp: new Date(),
-        likes: 0
-    };
-    
-    // Add to beginning of array (newest first)
-    confessions.unshift(confession);
-    
-    // Save to localStorage
-    saveConfessions();
-    
-    // Update UI
-    renderConfessions();
-    updateConfessionCount();
-    
-    // Show success animation
-    showSuccessAnimation();
+async function addConfession(text) {
+    try {
+        const { data, error } = await supabase
+            .from('confessions')
+            .insert([
+                {
+                    text: text,
+                    is_anonymous: true
+                }
+            ])
+            .select();
+
+        if (error) {
+            console.error('Error adding confession:', error);
+            return false;
+        }
+
+        // Reload confessions to get the updated list
+        await loadConfessions();
+        return true;
+    } catch (error) {
+        console.error('Error adding confession:', error);
+        return false;
+    }
 }
 
 function renderConfessions() {
@@ -155,7 +288,10 @@ function createConfessionCard(confession) {
     card.className = 'confession-card';
     card.dataset.id = confession.id;
     
-    const timeAgo = getTimeAgo(confession.timestamp);
+    const timeAgo = getTimeAgo(confession.created_at);
+    const isLiked = userLikes.has(confession.id.toString());
+    
+    console.log(`Rendering confession ${confession.id}: like_count=${confession.like_count}, isLiked=${isLiked}`);
     
     card.innerHTML = `
         <div class="confession-text">${escapeHtml(confession.text)}</div>
@@ -163,8 +299,8 @@ function createConfessionCard(confession) {
             <div class="confession-time">${timeAgo}</div>
             <div class="confession-actions">
                 <button class="like-btn" onclick="toggleLike(${confession.id})">
-                    <span class="like-icon">${confession.liked ? '❤️' : '🤍'}</span>
-                    <span class="like-count">${confession.likes}</span>
+                    <span class="like-icon">${isLiked ? '❤️' : '🤍'}</span>
+                    <span class="like-count">${confession.like_count}</span>
                 </button>
             </div>
         </div>
@@ -198,13 +334,110 @@ function escapeHtml(text) {
     return div.innerHTML;
 }
 
-function toggleLike(confessionId) {
-    const confession = confessions.find(c => c.id === confessionId);
-    if (confession) {
-        confession.liked = !confession.liked;
-        confession.likes += confession.liked ? 1 : -1;
-        saveConfessions();
-        renderConfessions();
+async function toggleLike(confessionId) {
+    try {
+        const confessionIdStr = confessionId.toString();
+        const isCurrentlyLiked = userLikes.has(confessionIdStr);
+        
+        // Find the confession in our local array
+        const confession = confessions.find(c => c.id.toString() === confessionIdStr);
+        if (!confession) {
+            console.error('Confession not found:', confessionId);
+            return;
+        }
+
+        // Provide immediate UI feedback
+        const likeBtn = document.querySelector(`[onclick="toggleLike(${confessionId})"]`);
+        const likeIcon = likeBtn?.querySelector('.like-icon');
+        const likeCountSpan = likeBtn?.querySelector('.like-count');
+        
+        // Disable button to prevent double clicks
+        if (likeBtn) likeBtn.disabled = true;
+        
+        // Update UI immediately for better UX
+        if (isCurrentlyLiked) {
+            // Removing like
+            if (likeIcon) likeIcon.textContent = '🤍';
+            if (likeCountSpan) likeCountSpan.textContent = Math.max(0, confession.like_count - 1);
+            userLikes.delete(confessionIdStr);
+        } else {
+            // Adding like
+            if (likeIcon) likeIcon.textContent = '❤️';
+            if (likeCountSpan) likeCountSpan.textContent = confession.like_count + 1;
+            userLikes.add(confessionIdStr);
+        }
+        
+        // Update database
+        let dbError = null;
+        const isFarcasterUser = userIdentifier.startsWith('fid_');
+        const fid = isFarcasterUser ? parseInt(userIdentifier.replace('fid_', '')) : null;
+        
+        if (isCurrentlyLiked) {
+            // Remove like from database
+            let deleteQuery = supabase
+                .from('confession_likes')
+                .delete()
+                .eq('confession_id', confessionId);
+                
+            if (isFarcasterUser) {
+                deleteQuery = deleteQuery.eq('user_fid', fid);
+            } else {
+                deleteQuery = deleteQuery.eq('user_identifier', userIdentifier);
+            }
+            
+            const { error } = await deleteQuery;
+            dbError = error;
+        } else {
+            // Add like to database
+            const likeData = {
+                confession_id: confessionId,
+                user_fid: fid,
+                user_identifier: isFarcasterUser ? null : userIdentifier
+            };
+            
+            const { data: insertData, error } = await supabase
+                .from('confession_likes')
+                .insert([likeData])
+                .select();
+            
+            console.log('Insert like result:', { insertData, error, likeData });
+            dbError = error;
+        }
+        
+        if (dbError) {
+            console.error('Database error:', dbError);
+            // Revert UI changes on error
+            if (isCurrentlyLiked) {
+                if (likeIcon) likeIcon.textContent = '❤️';
+                if (likeCountSpan) likeCountSpan.textContent = confession.like_count;
+                userLikes.add(confessionIdStr);
+            } else {
+                if (likeIcon) likeIcon.textContent = '🤍';
+                if (likeCountSpan) likeCountSpan.textContent = confession.like_count;
+                userLikes.delete(confessionIdStr);
+            }
+            showToast('Failed to update like. Please try again.', 'error');
+        } else {
+            // Success - manually recalculate like counts and reload
+            await recalculateLikeCounts();
+            
+            // Small delay to ensure database has processed updates
+            await new Promise(resolve => setTimeout(resolve, 500));
+            
+            await loadConfessions();
+            await loadUserLikes();
+        }
+        
+        // Re-enable button
+        if (likeBtn) likeBtn.disabled = false;
+        
+    } catch (error) {
+        console.error('Error toggling like:', error);
+        showToast('Failed to update like. Please try again.', 'error');
+        
+        // Re-enable button on error
+        const likeBtn = document.querySelector(`[onclick="toggleLike(${confessionId})"]`);
+        if (likeBtn) likeBtn.disabled = false;
     }
 }
 
@@ -212,60 +445,214 @@ function updateConfessionCount() {
     confessionCount.textContent = confessions.length;
 }
 
-function saveConfessions() {
-    localStorage.setItem('spicyConfessions', JSON.stringify(confessions));
+// Generate anonymous user identifier
+function generateUserIdentifier() {
+    return 'anon_' + Math.random().toString(36).substr(2, 16) + '_' + Date.now();
 }
 
-function loadConfessions() {
-    const saved = localStorage.getItem('spicyConfessions');
-    if (saved) {
-        confessions = JSON.parse(saved);
+// Manually recalculate like counts (for when triggers don't work)
+async function recalculateLikeCounts() {
+    try {
+        console.log('Manually recalculating like counts...');
+        
+        // Get all confessions
+        const { data: confessionsData, error: confessionsError } = await supabase
+            .from('confessions')
+            .select('id');
+            
+        if (confessionsError) {
+            console.error('Error getting confessions:', confessionsError);
+            return;
+        }
+        
+        // Update each confession's like count
+        for (const confession of confessionsData) {
+            // Count likes for this confession
+            const { count, error: countError } = await supabase
+                .from('confession_likes')
+                .select('*', { count: 'exact', head: true })
+                .eq('confession_id', confession.id);
+                
+            if (countError) {
+                console.error(`Error counting likes for confession ${confession.id}:`, countError);
+                continue;
+            }
+            
+            // Update the confession's like count
+            const { error: updateError } = await supabase
+                .from('confessions')
+                .update({ like_count: count || 0 })
+                .eq('id', confession.id);
+                
+            if (updateError) {
+                console.error(`Error updating like count for confession ${confession.id}:`, updateError);
+            } else {
+                console.log(`Updated confession ${confession.id} like count to ${count || 0}`);
+            }
+        }
+        
+        console.log('Like counts recalculated successfully');
+    } catch (error) {
+        console.error('Error recalculating like counts:', error);
+    }
+}
+
+// Load confessions from Supabase
+async function loadConfessions() {
+    try {
+        // Force fresh data by adding a timestamp parameter to bypass caching
+        const timestamp = Date.now();
+        console.log(`Loading confessions at ${timestamp}...`);
+        
+        // Get confessions and manually calculate like counts from the likes table
+        const { data: confessionsData, error } = await supabase
+            .from('confessions')
+            .select(`
+                id,
+                text,
+                created_at,
+                updated_at,
+                is_anonymous
+            `)
+            .order('created_at', { ascending: false })
+            .limit(50);
+            
+        if (error) {
+            console.error('Error loading confessions:', error);
+            return;
+        }
+        
+        // For each confession, get the actual like count from confession_likes table
+        const confessionsWithLikes = await Promise.all(
+            confessionsData.map(async (confession) => {
+                const { count, error: countError } = await supabase
+                    .from('confession_likes')
+                    .select('*', { count: 'exact', head: true })
+                    .eq('confession_id', confession.id);
+                    
+                if (countError) {
+                    console.error(`Error counting likes for confession ${confession.id}:`, countError);
+                    return { ...confession, like_count: 0 };
+                }
+                
+                console.log(`Confession ${confession.id} has ${count || 0} likes from likes table`);
+                return { ...confession, like_count: count || 0 };
+            })
+        );
+        
+        confessions = confessionsWithLikes || [];
+        console.log('Loaded confessions with like counts:', confessions);
+        
+        // Log specific like counts for debugging
+        confessions.forEach(confession => {
+            console.log(`Confession ${confession.id}: "${confession.text}" has ${confession.like_count} likes`);
+        });
+        
         renderConfessions();
+        updateConfessionCount();
+    } catch (error) {
+        console.error('Error loading confessions:', error);
+    }
+}
+
+// Load user's likes from Supabase
+async function loadUserLikes() {
+    try {
+        const isFarcasterUser = userIdentifier.startsWith('fid_');
+        const fid = isFarcasterUser ? parseInt(userIdentifier.replace('fid_', '')) : null;
+        
+        let query = supabase
+            .from('confession_likes')
+            .select('confession_id');
+            
+        if (isFarcasterUser) {
+            query = query.eq('user_fid', fid);
+        } else {
+            query = query.eq('user_identifier', userIdentifier);
+        }
+        
+        const { data, error } = await query;
+
+        if (error) {
+            console.error('Error loading user likes:', error);
+            return;
+        }
+
+        userLikes.clear();
+        data?.forEach(like => {
+            userLikes.add(like.confession_id.toString());
+        });
+        
+        console.log('Loaded user likes:', Array.from(userLikes));
+        
+        // Re-render confessions to update like states
+        renderConfessions();
+    } catch (error) {
+        console.error('Error loading user likes:', error);
     }
 }
 
 function showSuccessAnimation() {
-    // Create a temporary success message
-    const successMsg = document.createElement('div');
-    successMsg.className = 'success-message';
-    successMsg.textContent = '🔥 Confession posted! 🔥';
-    successMsg.style.cssText = `
+    showToast('🔥 Confession posted! 🔥', 'success');
+}
+
+function showErrorAnimation() {
+    showToast('❌ Failed to post confession. Please try again.', 'error');
+}
+
+function showToast(message, type = 'success') {
+    const toast = document.createElement('div');
+    toast.className = `toast-message ${type}`;
+    toast.textContent = message;
+    
+    const bgColor = type === 'success' 
+        ? 'linear-gradient(45deg, #ff6b6b, #ff8e8e)' 
+        : 'linear-gradient(45deg, #e74c3c, #c0392b)';
+    
+    toast.style.cssText = `
         position: fixed;
-        top: 50%;
+        bottom: 30px;
         left: 50%;
-        transform: translate(-50%, -50%);
-        background: linear-gradient(45deg, #ff6b6b, #ff8e8e);
+        transform: translateX(-50%);
+        background: ${bgColor};
         color: white;
         padding: 15px 25px;
         border-radius: 25px;
         font-weight: 600;
         z-index: 2000;
-        animation: successPop 2s ease-out forwards;
+        animation: toastSlideUp 2s ease-out forwards;
+        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
     `;
     
-    document.body.appendChild(successMsg);
+    document.body.appendChild(toast);
     
-    // Remove after animation
+    // Remove after animation (shorter duration)
     setTimeout(() => {
-        document.body.removeChild(successMsg);
+        if (document.body.contains(toast)) {
+            document.body.removeChild(toast);
+        }
     }, 2000);
 }
 
-// Add success animation CSS
+// Add toast animation CSS
 const style = document.createElement('style');
 style.textContent = `
-    @keyframes successPop {
+    @keyframes toastSlideUp {
         0% {
             opacity: 0;
-            transform: translate(-50%, -50%) scale(0.5);
+            transform: translateX(-50%) translateY(20px) scale(0.9);
         }
-        50% {
+        15% {
             opacity: 1;
-            transform: translate(-50%, -50%) scale(1.1);
+            transform: translateX(-50%) translateY(0px) scale(1.05);
+        }
+        85% {
+            opacity: 1;
+            transform: translateX(-50%) translateY(0px) scale(1);
         }
         100% {
             opacity: 0;
-            transform: translate(-50%, -50%) scale(1);
+            transform: translateX(-50%) translateY(-10px) scale(0.95);
         }
     }
     
@@ -297,8 +684,13 @@ style.textContent = `
         transition: background-color 0.3s ease;
     }
     
-    .like-btn:hover {
+    .like-btn:hover:not(:disabled) {
         background-color: rgba(255, 107, 107, 0.1);
+    }
+    
+    .like-btn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
     }
     
     .like-icon {
